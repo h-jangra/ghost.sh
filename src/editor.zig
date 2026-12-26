@@ -302,10 +302,9 @@ pub const Editor = struct {
 
         const pos_info = completion.getCommandPositionInfo(input);
 
-        // 1) Command history (full-line prefix), highest priority.
+        // 1) Command history (full-line prefix), highest priority (most recent first).
         for (self.history.items) |h| {
             if (std.mem.startsWith(u8, h, input) and h.len > input.len) {
-                if (self.isCommandFailed(h)) continue;
                 self.ghost_suggestion = h[input.len..];
                 return;
             }

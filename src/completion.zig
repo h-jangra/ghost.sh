@@ -393,27 +393,18 @@ pub const CommandPositionInfo = struct {
 /// Best command-name suggestion from history for a token prefix.
 /// Ranks by frequency then recency (most recent wins ties). Strict prefix only.
 pub fn findHistoryCommandName(history: []const []const u8, token: []const u8, cmd_status: ?*const std.StringHashMap(u8)) ?[]const u8 {
+    _ = cmd_status;
     if (token.len == 0) return null;
     var best: ?[]const u8 = null;
     var best_freq: u32 = 0;
     var best_idx: usize = std.math.maxInt(usize);
 
     for (history, 0..) |h, i| {
-        if (cmd_status) |s| {
-            if (s.get(h)) |st| {
-                if (st != 0) continue;
-            }
-        }
         const cmd = firstWord(h);
         if (cmd.len <= token.len or !std.mem.startsWith(u8, cmd, token)) continue;
 
         var seen_before = false;
         for (history[0..i]) |prev| {
-            if (cmd_status) |s| {
-                if (s.get(prev)) |st| {
-                    if (st != 0) continue;
-                }
-            }
             if (std.mem.eql(u8, firstWord(prev), cmd)) {
                 seen_before = true;
                 break;
@@ -423,11 +414,6 @@ pub fn findHistoryCommandName(history: []const []const u8, token: []const u8, cm
 
         var freq: u32 = 0;
         for (history) |h2| {
-            if (cmd_status) |s| {
-                if (s.get(h2)) |st| {
-                    if (st != 0) continue;
-                }
-            }
             if (std.mem.eql(u8, firstWord(h2), cmd)) freq += 1;
         }
         if (freq > best_freq or (freq == best_freq and i < best_idx)) {
@@ -1233,6 +1219,7 @@ pub fn collectHistoryCandidates(
     cursor_pos: usize,
     cmd_status: ?*const std.StringHashMap(u8),
 ) void {
+    _ = cmd_status;
     const pt = @min(cursor_pos, line.len);
     const start = findCompletionStart(line, pt);
     const token = line[start..pt];
@@ -1244,11 +1231,6 @@ pub fn collectHistoryCandidates(
 
     if (pos_info.is_command_position) {
         for (history, 0..) |h, i| {
-            if (cmd_status) |s| {
-                if (s.get(h)) |st| {
-                    if (st != 0) continue;
-                }
-            }
             const cmd = firstWord(h);
             if (cmd.len <= token.len or !std.mem.startsWith(u8, cmd, token)) continue;
             var seen = false;
@@ -1261,11 +1243,6 @@ pub fn collectHistoryCandidates(
             if (seen) continue;
             var freq: u32 = 0;
             for (history) |h2| {
-                if (cmd_status) |s2| {
-                    if (s2.get(h2)) |st| {
-                        if (st != 0) continue;
-                    }
-                }
                 if (std.mem.eql(u8, firstWord(h2), cmd)) freq += 1;
             }
             scored.append(.{ .name = cmd, .freq = freq, .recency = history.len - i }) catch continue;
@@ -1274,11 +1251,6 @@ pub fn collectHistoryCandidates(
         const ctx_cmd = pos_info.prefix;
         if (ctx_cmd.len == 0) return;
         for (history, 0..) |h, i| {
-            if (cmd_status) |s| {
-                if (s.get(h)) |st| {
-                    if (st != 0) continue;
-                }
-            }
             if (!std.mem.eql(u8, firstWord(h), ctx_cmd)) continue;
             var it = std.mem.tokenizeAny(u8, h, " \t\r\n");
             while (it.next()) |t| {
@@ -1294,11 +1266,6 @@ pub fn collectHistoryCandidates(
                 if (seen) continue;
                 var freq: u32 = 0;
                 for (history) |h2| {
-                    if (cmd_status) |s2| {
-                        if (s2.get(h2)) |st| {
-                            if (st != 0) continue;
-                        }
-                    }
                     if (!std.mem.eql(u8, firstWord(h2), ctx_cmd)) continue;
                     var it2 = std.mem.tokenizeAny(u8, h2, " \t\r\n");
                     while (it2.next()) |t2| {
@@ -1355,9 +1322,6 @@ pub fn collectCompletionsWithEnv(
             expandPathNative(allocator, environ, candidates, token, false, true);
             if (candidates.items.len > 0) return;
         } else {
-            for (BUILTINS_AND_KEYWORDS) |kw| {
-                if (std.mem.startsWith(u8, kw, token)) addCandidate(allocator, candidates, kw);
-            }
             if (command_cache_opt) |cc| {
                 const idx = std.sort.lowerBound([]const u8, cc.commands.items, token, comparePrefix);
                 var i = idx;
@@ -1366,6 +1330,9 @@ pub fn collectCompletionsWithEnv(
                     if (!std.mem.startsWith(u8, cmd, token)) break;
                     addCandidate(allocator, candidates, cmd);
                 }
+            }
+            for (BUILTINS_AND_KEYWORDS) |kw| {
+                if (std.mem.startsWith(u8, kw, token)) addCandidate(allocator, candidates, kw);
             }
             if (candidates.items.len > 0) return;
         }
