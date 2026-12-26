@@ -9,14 +9,15 @@ pub const MenuLayout = struct {
     vis_rows: usize,
     total_rows: usize,
 
-    pub fn calculate(candidates_len: usize, max_candidate_len: usize, term_cols: usize) MenuLayout {
+    pub fn calculate(candidates_len: usize, max_candidate_len: usize, term_cols: usize, term_rows: usize) MenuLayout {
         const col_w = @min(@max(max_candidate_len + 2, 12), term_cols);
         const num_cols = @max(if (term_cols >= col_w) term_cols / col_w else 1, 1);
         const total_rows = (candidates_len + num_cols - 1) / num_cols;
+        const max_rows: usize = if (term_rows > 6) @min(term_rows - 4, 12) else 3;
         return .{
             .col_w = col_w,
             .num_cols = num_cols,
-            .vis_rows = @min(total_rows, 5),
+            .vis_rows = @min(total_rows, @max(max_rows, 1)),
             .total_rows = total_rows,
         };
     }
@@ -180,6 +181,198 @@ pub fn appendBufferWithCrlf(buf: *ArrayList(u8), text: []const u8) !void {
     if (start < text.len) {
         try buf.appendSlice(text[start..]);
     }
+}
+
+const completion = @import("completion.zig");
+
+fn isCmdSep(c: u8) bool {
+    return c == '|' or c == '&' or c == ';' or c == '(' or c == ')' or c == '\n';
+}
+
+pub fn appendHighlightedBuffer(buf: *ArrayList(u8), editor: anytype) !void {
+    const text = editor.buffer.items;
+    const env = editor.environ;
+    const cache = &editor.command_cache;
+    const extra_names = editor.extra_names;
+
+    var i: usize = 0;
+    var at_cmd_pos = true;
+    var in_single = false;
+    var in_double = false;
+    var escaped = false;
+    var token_start: usize = 0;
+    var in_token = false;
+    var token_is_cmd = false;
+
+    const flush_plain = struct {
+        fn f(b: *ArrayList(u8), s: []const u8) !void {
+            try appendBufferWithCrlf(b, s);
+        }
+    }.f;
+
+    while (i < text.len) {
+        const c = text[i];
+
+        if (escaped) {
+            // part of token
+            if (!in_token) { in_token = true; token_start = i - 1; token_is_cmd = at_cmd_pos; }
+            escaped = false;
+            i += 1;
+            continue;
+        }
+
+        if (c == '\\' and !in_single) {
+            if (!in_token) { in_token = true; token_start = i; token_is_cmd = at_cmd_pos; }
+            escaped = true;
+            i += 1;
+            continue;
+        }
+
+        if (c == '\'' and !in_double) {
+            if (!in_token) { in_token = true; token_start = i; token_is_cmd = at_cmd_pos; }
+            in_single = !in_single;
+            i += 1;
+            // keep consuming until close
+            if (in_single) {
+                while (i < text.len and text[i] != '\'') : (i += 1) {}
+                if (i < text.len) { i += 1; in_single = false; }
+            }
+            // token continues until whitespace/sep
+            continue;
+        }
+
+        if (c == '"' and !in_single) {
+            if (!in_token) { in_token = true; token_start = i; token_is_cmd = at_cmd_pos; }
+            in_double = !in_double;
+            i += 1;
+            // consume string content with highlighting as a whole token
+            while (i < text.len) {
+                const sc = text[i];
+                if (sc == '\\' and i + 1 < text.len) { i += 2; continue; }
+                if (sc == '"') { i += 1; in_double = false; break; }
+                i += 1;
+            }
+            continue;
+        }
+
+        if (!in_single and !in_double) {
+            // operator/separator
+            if (isCmdSep(c) or c == '>' or c == '<') {
+                // flush pending token
+                if (in_token) {
+                    const tok = text[token_start..i];
+                    try emitToken(buf, tok, token_is_cmd, env, cache, extra_names);
+                    in_token = false;
+                    if (token_is_cmd) at_cmd_pos = isWrapperToken(tok);
+                }
+                // emit operator
+                try buf.appendSlice("\x1b[36m");
+                // handle &&, ||, >>, <<
+                if ((c == '&' or c == '|') and i + 1 < text.len and text[i + 1] == c) {
+                    try buf.append(text[i]);
+                    try buf.append(text[i + 1]);
+                    i += 2;
+                } else if ((c == '>' or c == '<') and i + 1 < text.len and (text[i + 1] == c or (c == '>' and text[i + 1] == '&') or (c == '<' and text[i + 1] == '&'))) {
+                    try buf.append(text[i]);
+                    try buf.append(text[i + 1]);
+                    i += 2;
+                } else if (c == '\n') {
+                    try buf.appendSlice("\x1b[0m");
+                    try buf.appendSlice("\r\n");
+                    i += 1;
+                    at_cmd_pos = true;
+                    continue;
+                } else {
+                    try buf.append(c);
+                    i += 1;
+                }
+                try buf.appendSlice("\x1b[0m");
+                at_cmd_pos = (c == '|' or c == '&' or c == ';' or c == '(' or c == '\n');
+                // for redirections, next word is arg not command
+                if (c == '>' or c == '<') at_cmd_pos = false;
+                continue;
+            }
+
+            if (c == ' ' or c == '\t') {
+                if (in_token) {
+                    const tok = text[token_start..i];
+                    try emitToken(buf, tok, token_is_cmd, env, cache, extra_names);
+                    in_token = false;
+                    if (token_is_cmd) at_cmd_pos = isWrapperToken(tok);
+                }
+                try buf.append(c);
+                i += 1;
+                continue;
+            }
+
+            // start or continue token
+            if (!in_token) {
+                in_token = true;
+                token_start = i;
+                token_is_cmd = at_cmd_pos;
+            }
+            i += 1;
+            continue;
+        }
+
+        // inside double quote but we handled above; fallback
+        if (!in_token) { in_token = true; token_start = i; token_is_cmd = at_cmd_pos; }
+        i += 1;
+    }
+
+    if (in_token) {
+        try emitToken(buf, text[token_start..text.len], token_is_cmd, env, cache, extra_names);
+    } else {
+        _ = flush_plain;
+    }
+}
+
+fn emitToken(buf: *ArrayList(u8), token: []const u8, is_cmd: bool, env: std.process.Environ, cache: *const completion.CommandCache, extra_names: []const u8) !void {
+    if (token.len == 0) return;
+    // Strings
+    if (token[0] == '\'' or token[0] == '"') {
+        try buf.appendSlice("\x1b[33m");
+        try appendBufferWithCrlf(buf, token);
+        try buf.appendSlice("\x1b[0m");
+        return;
+    }
+    if (is_cmd) {
+        const valid = completion.isValidCommandName(token, env, cache, extra_names) or isAssignmentWord(token);
+        const known_prefix = valid or completion.isCommandPrefix(token, cache) or completion.isExtraName(token, extra_names);
+        if (valid) {
+            try buf.appendSlice("\x1b[32m");
+        } else if (known_prefix) {
+            try buf.appendSlice("\x1b[33m");
+        } else {
+            try buf.appendSlice("\x1b[31m");
+        }
+        try appendBufferWithCrlf(buf, token);
+        try buf.appendSlice("\x1b[0m");
+        return;
+    }
+    // flags
+    if (token[0] == '-') {
+        try buf.appendSlice("\x1b[35m");
+        try appendBufferWithCrlf(buf, token);
+        try buf.appendSlice("\x1b[0m");
+        return;
+    }
+    try appendBufferWithCrlf(buf, token);
+}
+
+fn isAssignmentWord(token: []const u8) bool {
+    const eq = std.mem.indexOfScalar(u8, token, '=') orelse return false;
+    if (eq == 0) return false;
+    for (token[0..eq]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    return true;
+}
+
+fn isWrapperToken(tok: []const u8) bool {
+    const wrappers = [_][]const u8{ "sudo", "doas", "env", "command", "builtin", "time", "nice", "nohup", "strace", "ltrace", "xargs" };
+    for (wrappers) |w| if (std.mem.eql(u8, tok, w)) return true;
+    return false;
 }
 
 pub const TextLayout = struct {
@@ -420,10 +613,10 @@ pub fn renderEditor(editor: *Editor) !void {
     );
 
     try buf.appendSlice(editor.prompt_last_line);
-    try appendBufferWithCrlf(buf, editor.buffer.items);
+    try appendHighlightedBuffer(buf, editor);
 
     if (editor.ghost_suggestion) |sugg| {
-        try buf.appendSlice("\x1b[38;5;244m");
+        try buf.appendSlice("\x1b[2m");
         try appendBufferWithCrlf(buf, sugg);
         try buf.appendSlice("\x1b[0m");
     }
@@ -431,20 +624,24 @@ pub fn renderEditor(editor: *Editor) !void {
     var vis_rows: usize = 0;
     if (editor.in_completion and editor.candidates.items.len > 0) {
         const max_w = if (editor.max_candidate_width > 0) editor.max_candidate_width else getMaxCandidateWidth(editor.candidates.items);
-        const menu_layout = MenuLayout.calculate(editor.candidates.items.len, max_w, term_cols);
+        const menu_layout = MenuLayout.calculate(editor.candidates.items.len, max_w, term_cols, if (ws.rows > 0) ws.rows else 24);
         vis_rows = menu_layout.vis_rows;
 
         const cur_row = editor.selected_candidate / menu_layout.num_cols;
         const start_row = if (cur_row >= vis_rows) cur_row - vis_rows + 1 else 0;
 
+        const match_prefix = if (editor.comp_start_byte <= editor.cursor_pos and editor.cursor_pos <= editor.buffer.items.len)
+            editor.buffer.items[editor.comp_start_byte..editor.cursor_pos]
+        else
+            "";
         var r = start_row;
         var drawn_lines: usize = 0;
         while (r < start_row + vis_rows and r < menu_layout.total_rows) : (r += 1) {
             try buf.appendSlice("\n\r\x1b[2K");
             drawn_lines += 1;
-            var c: usize = 0;
-            while (c < menu_layout.num_cols) : (c += 1) {
-                const idx = r * menu_layout.num_cols + c;
+            var ccol: usize = 0;
+            while (ccol < menu_layout.num_cols) : (ccol += 1) {
+                const idx = r * menu_layout.num_cols + ccol;
                 if (idx < editor.candidates.items.len) {
                     const item = editor.candidates.items[idx];
                     const is_selected = (idx == editor.selected_candidate);
@@ -453,32 +650,46 @@ pub fn renderEditor(editor: *Editor) !void {
                     if (is_selected) {
                         try buf.appendSlice("\x1b[7m");
                     } else if (is_dir) {
-                        try buf.appendSlice("\x1b[1;34m");
+                        try buf.appendSlice("\x1b[34m");
                     }
 
                     const item_vw = getVisibleWidth(item);
+                    const mlen: usize = if (match_prefix.len > 0 and std.ascii.startsWithIgnoreCase(item, match_prefix)) match_prefix.len else 0;
                     if (item_vw > menu_layout.col_w - 1 and menu_layout.col_w >= 3) {
                         var trunc_bytes: usize = 0;
                         var cur_w: usize = 0;
                         while (trunc_bytes < item.len and cur_w + 2 < menu_layout.col_w) {
                             const next_tb = skipNonPrinting(item, trunc_bytes);
-                            if (next_tb > trunc_bytes) {
-                                trunc_bytes = next_tb;
-                                continue;
-                            }
+                            if (next_tb > trunc_bytes) { trunc_bytes = next_tb; continue; }
                             const slen = std.unicode.utf8ByteSequenceLength(item[trunc_bytes]) catch 1;
                             if (trunc_bytes + slen > item.len) break;
                             cur_w += if (isFullWidth(std.unicode.utf8Decode(item[trunc_bytes .. trunc_bytes + slen]) catch 0)) 2 else 1;
                             trunc_bytes += slen;
                         }
-                        try buf.appendSlice(item[0..trunc_bytes]);
+                        if (mlen > 0 and mlen <= trunc_bytes and !is_selected) {
+                            try buf.appendSlice("\x1b[36m");
+                            try buf.appendSlice(item[0..mlen]);
+                            try buf.appendSlice("\x1b[0m");
+                            if (is_dir) try buf.appendSlice("\x1b[34m");
+                            try buf.appendSlice(item[mlen..trunc_bytes]);
+                        } else {
+                            try buf.appendSlice(item[0..trunc_bytes]);
+                        }
                         try buf.appendSlice("…");
                         if (menu_layout.col_w > cur_w + 2) {
                             var pad = (menu_layout.col_w - 1) - (cur_w + 1);
                             while (pad > 0) : (pad -= 1) try buf.append(' ');
                         }
                     } else {
-                        try buf.appendSlice(item);
+                        if (mlen > 0 and !is_selected) {
+                            try buf.appendSlice("\x1b[36m");
+                            try buf.appendSlice(item[0..mlen]);
+                            try buf.appendSlice("\x1b[0m");
+                            if (is_dir) try buf.appendSlice("\x1b[34m");
+                            try buf.appendSlice(item[mlen..]);
+                        } else {
+                            try buf.appendSlice(item);
+                        }
                         if (menu_layout.col_w > item_vw + 1) {
                             var pad = (menu_layout.col_w - 1) - item_vw;
                             while (pad > 0) : (pad -= 1) try buf.append(' ');
@@ -522,12 +733,12 @@ test "renderEditor with and without ghost suggestion" {
     ed.ghost_suggestion = "c";
 
     try renderEditor(&ed);
-    try std.testing.expect(std.mem.indexOf(u8, ed.render_buf.items, "\x1b[38;5;244mc\x1b[0m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ed.render_buf.items, "\x1b[2mc\x1b[0m") != null);
 
     ed.ghost_suggestion = null;
     try renderEditor(&ed);
-    try std.testing.expect(std.mem.indexOf(u8, ed.render_buf.items, "\x1b[38;5;244m") == null);
-    try std.testing.expect(std.mem.indexOf(u8, ed.render_buf.items, "> ll") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ed.render_buf.items, "\x1b[2mc\x1b[0m") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ed.render_buf.items, "ll") != null);
 }
 
 test "calculateLayout single line and multi line" {

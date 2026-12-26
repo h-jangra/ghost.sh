@@ -98,10 +98,14 @@ pub const Editor = struct {
     buffer: ArrayList(u8),
     cursor_pos: usize = 0,
     history: ArrayList([]const u8),
+    cmd_status: std.StringHashMap(u8),
     hist_index: ?usize = null,
     saved_input: ArrayList(u8),
     ghost_suggestion: ?[]const u8 = null,
     ghost_buf: ArrayList(u8),
+    invalid_command: bool = false,
+    suppress_cmd: []const u8 = "",
+    extra_names: []const u8 = "",
     command_cache: completion.CommandCache,
     completion_cache: CompletionCache,
 
@@ -137,6 +141,7 @@ pub const Editor = struct {
             .prompt_vis_w = render.getVisibleWidth(last),
             .buffer = ArrayList(u8).init(allocator),
             .history = ArrayList([]const u8).init(allocator),
+            .cmd_status = std.StringHashMap(u8).init(allocator),
             .saved_input = ArrayList(u8).init(allocator),
             .candidates = ArrayList([]const u8).init(allocator),
             .isearch_query = ArrayList(u8).init(allocator),
@@ -144,6 +149,7 @@ pub const Editor = struct {
             .command_cache = completion.CommandCache.init(allocator),
             .completion_cache = CompletionCache.init(allocator),
             .ghost_buf = ArrayList(u8).init(allocator),
+            .invalid_command = false,
         };
         ed.buffer.ensureTotalCapacity(256) catch {};
         ed.history.ensureTotalCapacity(2048) catch {};
@@ -158,6 +164,9 @@ pub const Editor = struct {
         self.buffer.deinit();
         for (self.history.items) |item| self.allocator.free(item);
         self.history.deinit();
+        var it = self.cmd_status.iterator();
+        while (it.next()) |e| self.allocator.free(e.key_ptr.*);
+        self.cmd_status.deinit();
         self.saved_input.deinit();
         self.clearCandidates();
         self.candidates.deinit();
@@ -166,6 +175,48 @@ pub const Editor = struct {
         self.command_cache.deinit();
         self.completion_cache.deinit();
         self.ghost_buf.deinit();
+    }
+
+    fn hexDecode(allocator: std.mem.Allocator, hex: []const u8) ?[]u8 {
+        if (hex.len % 2 != 0) return null;
+        const out = allocator.alloc(u8, hex.len / 2) catch return null;
+        var i: usize = 0;
+        while (i < out.len) : (i += 1) {
+            const hi = std.fmt.charToDigit(hex[i * 2], 16) catch {
+                allocator.free(out);
+                return null;
+            };
+            const lo = std.fmt.charToDigit(hex[i * 2 + 1], 16) catch {
+                allocator.free(out);
+                return null;
+            };
+            out[i] = @as(u8, hi) * 16 + @as(u8, lo);
+        }
+        return out;
+    }
+
+    pub fn loadStatusFromFile(self: *Editor, path: []const u8) void {
+        const content = readFileAlloc(self.allocator, path, 2 * 1024 * 1024) orelse return;
+        defer self.allocator.free(content);
+        var lines = std.mem.splitScalar(u8, content, '\n');
+        while (lines.next()) |line| {
+            const l = std.mem.trimEnd(u8, line, "\r");
+            if (l.len == 0) continue;
+            const tab = std.mem.indexOfScalar(u8, l, '\t') orelse continue;
+            const status = std.fmt.parseInt(u8, l[0..tab], 10) catch continue;
+            const cmd = hexDecode(self.allocator, l[tab + 1 ..]) orelse continue;
+            if (self.cmd_status.getPtr(cmd)) |p| {
+                p.* = status;
+                self.allocator.free(cmd);
+            } else {
+                self.cmd_status.put(cmd, status) catch self.allocator.free(cmd);
+            }
+        }
+    }
+
+    pub fn isCommandFailed(self: *const Editor, cmd: []const u8) bool {
+        if (self.cmd_status.get(cmd)) |s| return s != 0;
+        return false;
     }
 
     pub fn loadHistoryFromFile(self: *Editor, path: []const u8) void {
@@ -219,10 +270,19 @@ pub const Editor = struct {
         self.ghost_suggestion = null;
         self.ghost_buf.clearRetainingCapacity();
         if (self.in_completion or self.in_paste or self.in_isearch) return;
-        if (self.cursor_pos != self.buffer.items.len or self.buffer.items.len == 0) return;
+        if (self.buffer.items.len == 0) return;
         if (self.buffer.items[0] == ' ') return;
 
         const input = self.buffer.items;
+
+        // If cursor sits inside the buffer (mid-line), compute the token at the
+        // cursor instead of requiring cursor at end-of-line.
+        const comp_start = completion.findCompletionStart(input, self.cursor_pos);
+        const token_at_cursor = input[comp_start..self.cursor_pos];
+
+        // Cursor-aware ghost only triggers at end-of-line or when the cursor
+        // ends a non-empty token (word-by-word acceptance).
+        if (self.cursor_pos != self.buffer.items.len and token_at_cursor.len == 0) return;
 
         if (self.history.items.len > 0 and (input[0] == '^' or std.mem.indexOfScalar(u8, input, '!') != null)) {
             const exp_res = history_expansion.expandHistory(self.allocator, input, self.history.items, "") catch null;
@@ -238,15 +298,21 @@ pub const Editor = struct {
             }
         }
 
+        self.invalid_command = false;
+
+        const pos_info = completion.getCommandPositionInfo(input);
+
+        // 1) Command history (full-line prefix), highest priority.
         for (self.history.items) |h| {
             if (std.mem.startsWith(u8, h, input) and h.len > input.len) {
+                if (self.isCommandFailed(h)) continue;
                 self.ghost_suggestion = h[input.len..];
                 return;
             }
         }
 
-        const pos_info = completion.getCommandPositionInfo(input);
-        if (pos_info.is_command_position and pos_info.prefix.len > 0) {
+        const in_command_pos = pos_info.is_command_position and pos_info.prefix.len > 0;
+        if (in_command_pos) {
             if (std.mem.indexOfScalar(u8, pos_info.prefix, '/') != null or std.mem.startsWith(u8, pos_info.prefix, "~")) {
                 var path_buf: [512]u8 = undefined;
                 if (completion.findPathMatch(self.environ, pos_info.prefix, &path_buf)) |sugg| {
@@ -255,12 +321,27 @@ pub const Editor = struct {
                     return;
                 }
             } else {
+                // 2) Executables/shell commands.
+                if (completion.findHistoryCommandName(self.history.items, pos_info.prefix, &self.cmd_status)) |full_cmd| {
+                    if (full_cmd.len > pos_info.prefix.len) {
+                        self.ghost_buf.appendSlice(full_cmd[pos_info.prefix.len..]) catch return;
+                        self.ghost_suggestion = self.ghost_buf.items;
+                        return;
+                    }
+                }
                 if (self.command_cache.findMatch(pos_info.prefix)) |full_cmd| {
                     if (full_cmd.len > pos_info.prefix.len) {
                         self.ghost_buf.appendSlice(full_cmd[pos_info.prefix.len..]) catch return;
                         self.ghost_suggestion = self.ghost_buf.items;
                         return;
                     }
+                }
+                // 3) Directories/filesystem paths.
+                var path_buf: [512]u8 = undefined;
+                if (completion.findPathMatchStrictDir(self.environ, pos_info.prefix, &path_buf)) |sugg| {
+                    self.ghost_buf.appendSlice(sugg) catch return;
+                    self.ghost_suggestion = self.ghost_buf.items;
+                    return;
                 }
             }
         }
@@ -319,13 +400,13 @@ pub const Editor = struct {
         self.completion_cache.prefix = self.allocator.dupe(u8, comp_prefix) catch null;
 
         completion.collectCompletionsNativeOnly(
-            self.allocator,
-            self.environ,
-            &self.command_cache,
-            &self.completion_cache.candidates,
-            input,
-            self.cursor_pos,
-        );
+             self.allocator,
+             self.environ,
+             &self.command_cache,
+             &self.completion_cache.candidates,
+             input,
+             self.cursor_pos,
+         );
 
         if (self.completion_cache.candidates.items.len == 0) {
             self.completion_cache.empty_token = self.allocator.dupe(u8, token) catch null;
@@ -352,6 +433,8 @@ pub const Editor = struct {
         self.clearCandidates();
         self.completion_cache.clear();
         self.comp_start_byte = completion.findCompletionStart(self.buffer.items, self.cursor_pos);
+
+        completion.collectHistoryCandidates(self.allocator, &self.candidates, self.history.items, self.buffer.items, self.cursor_pos, &self.cmd_status);
 
         completion.collectCompletionsWithEnv(
             self.allocator,
@@ -1189,5 +1272,159 @@ test "Editor z command consecutive tab completion" {
     }
     try std.testing.expect(found_nvim);
     try std.testing.expect(found_mango);
+}
+
+test "Editor tab completion shows partial and exact command matches" {
+    const allocator = std.testing.allocator;
+    const term = try Term.init();
+    defer @constCast(&term).deinit();
+
+    var editor = Editor.init(allocator, std.testing.io, std.process.Environ.empty, &term, "> ");
+    defer editor.deinit();
+
+    editor.command_cache.commands.clearRetainingCapacity();
+    editor.command_cache.loaded = true;
+    const a = editor.command_cache.arena.allocator();
+    try editor.command_cache.commands.append(try a.dupe(u8, "zzq"));
+    try editor.command_cache.commands.append(try a.dupe(u8, "zzqbar"));
+    try editor.command_cache.commands.append(try a.dupe(u8, "zzqbaz"));
+
+    // Partial match: Tab completion must show matching commands.
+    try editor.buffer.appendSlice("zz");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.collectCompletions();
+    var n: usize = 0;
+    for (editor.candidates.items) |c| {
+        if (std.mem.eql(u8, c, "zzq") or std.mem.eql(u8, c, "zzqbar") or std.mem.eql(u8, c, "zzqbaz")) n += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), n);
+
+    // Exact match: Tab completion must still invoke/show matching commands.
+    editor.buffer.clearRetainingCapacity();
+    try editor.buffer.appendSlice("zzq");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.collectCompletions();
+    n = 0;
+    for (editor.candidates.items) |c| {
+        if (std.mem.eql(u8, c, "zzq") or std.mem.eql(u8, c, "zzqbar") or std.mem.eql(u8, c, "zzqbaz")) n += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), n);
+}
+
+test "Editor ghost suggestions stay responsive for single-char and exact input" {
+    const allocator = std.testing.allocator;
+    const term = try Term.init();
+    defer @constCast(&term).deinit();
+
+    var editor = Editor.init(allocator, std.testing.io, std.process.Environ.empty, &term, "> ");
+    defer editor.deinit();
+
+    editor.command_cache.commands.clearRetainingCapacity();
+    editor.command_cache.loaded = true;
+    const a = editor.command_cache.arena.allocator();
+    try editor.command_cache.commands.append(try a.dupe(u8, "zzq"));
+    try editor.command_cache.commands.append(try a.dupe(u8, "zzqbar"));
+
+    // Single-character input gets a command suggestion.
+    try editor.buffer.appendSlice("z");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+
+    // Exact command still gets history suggestion; Tab completion stays independent.
+    const h = try allocator.dupe(u8, "zzq --flag");
+    try editor.history.append(h);
+    editor.buffer.clearRetainingCapacity();
+    try editor.buffer.appendSlice("zzq");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+    try std.testing.expectEqualStrings(" --flag", editor.ghost_suggestion.?);
+
+    editor.collectCompletions();
+    var n: usize = 0;
+    for (editor.candidates.items) |c| {
+        if (std.mem.eql(u8, c, "zzq") or std.mem.eql(u8, c, "zzqbar")) n += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), n);
+}
+
+
+test "Editor updateGhost command-position dir exact/partial/ambiguous" {
+    const allocator = std.testing.allocator;
+    const term = try Term.init();
+    defer @constCast(&term).deinit();
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.createDirPath(std.testing.io, "app");
+    try tmp_dir.dir.createDirPath(std.testing.io, "app2");
+    try tmp_dir.dir.createDirPath(std.testing.io, "apple");
+    {
+        const f = try tmp_dir.dir.createFile(std.testing.io, "apfile", .{});
+        defer f.close(std.testing.io);
+    }
+
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp_dir.dir.realPath(std.testing.io, &tmp_buf);
+    const tmp_path = tmp_buf[0..tmp_len];
+
+    var old_cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rc = posix.system.getcwd(&old_cwd_buf, old_cwd_buf.len);
+    const old_cwd = if (posix.errno(rc) == .SUCCESS) std.mem.sliceTo(&old_cwd_buf, 0) else ".";
+    defer {
+        var old_z: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (completion.toCStr(&old_z, old_cwd)) |pz| {
+            _ = posix.system.chdir(pz.ptr);
+        }
+    }
+    var new_z: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (completion.toCStr(&new_z, tmp_path)) |pz| {
+        _ = posix.system.chdir(pz.ptr);
+    }
+
+    var editor = Editor.init(allocator, std.testing.io, std.process.Environ.empty, &term, "> ");
+    defer editor.deinit();
+    editor.command_cache.commands.clearRetainingCapacity();
+    editor.command_cache.loaded = true;
+
+    // Partial dir name (ambiguous: app/app2/apple) -> directory suggestion, strict prefix.
+    try editor.buffer.appendSlice("ap");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+    try std.testing.expectEqualStrings("p/", editor.ghost_suggestion.?); // shortest: app
+
+    // Exact dir name still allows a longer strict-prefix suggestion.
+    editor.buffer.clearRetainingCapacity();
+    try editor.buffer.appendSlice("app");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+
+    // Partial after shared prefix -> suggests "e/" for apple.
+    editor.buffer.clearRetainingCapacity();
+    try editor.buffer.appendSlice("appl");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+    try std.testing.expectEqualStrings("e/", editor.ghost_suggestion.?);
+
+    // After Space: argument/path suggestions.
+    editor.buffer.clearRetainingCapacity();
+    try editor.buffer.appendSlice("cd ap");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+
+    // History suggestion still works for command-position prefixes.
+    const h1 = try allocator.dupe(u8, "greet prod");
+    try editor.history.append(h1);
+    editor.buffer.clearRetainingCapacity();
+    try editor.buffer.appendSlice("gre");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+    try std.testing.expectEqualStrings("et prod", editor.ghost_suggestion.?);
 }
 

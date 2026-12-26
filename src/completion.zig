@@ -124,6 +124,68 @@ pub fn isFileOrientedCommand(cmd: []const u8) bool {
     return false;
 }
 
+pub fn isBuiltinOrKeyword(cmd: []const u8) bool {
+    for (BUILTINS_AND_KEYWORDS) |kw| {
+        if (std.mem.eql(u8, cmd, kw)) return true;
+    }
+    return false;
+}
+
+pub fn isExtraName(token: []const u8, extra_names: []const u8) bool {
+    if (extra_names.len == 0 or token.len == 0) return false;
+    var it = std.mem.splitScalar(u8, extra_names, ':');
+    while (it.next()) |name| {
+        if (name.len > 0 and std.mem.eql(u8, name, token)) return true;
+    }
+    return false;
+}
+
+pub fn isValidCommandName(token: []const u8, environ: std.process.Environ, command_cache: *const CommandCache, extra_names: []const u8) bool {
+    if (token.len == 0) return false;
+    if (isBuiltinOrKeyword(token)) return true;
+    if (isExtraName(token, extra_names)) return true;
+
+    if (std.mem.indexOfScalar(u8, token, '/') != null or token[0] == '~') {
+        var path_buf: [4096]u8 = undefined;
+        const path = resolveDisplayPath(environ, token, &path_buf) orelse return false;
+        var path_z: [4096:0]u8 = undefined;
+        const pz = toCStr(&path_z, path) orelse return false;
+        return posix.system.access(pz.ptr, posix.X_OK) == 0;
+    }
+
+    return command_cache.contains(token);
+}
+
+pub fn isCommandPrefix(token: []const u8, command_cache: *const CommandCache) bool {
+    if (token.len == 0) return true;
+    if (isBuiltinOrKeyword(token)) return true;
+    if (command_cache.contains(token)) return true;
+    // prefix of any known command?
+    const idx = std.sort.lowerBound([]const u8, command_cache.commands.items, token, comparePrefix);
+    if (idx < command_cache.commands.items.len and std.mem.startsWith(u8, command_cache.commands.items[idx], token)) return true;
+    // also allow paths being typed
+    if (std.mem.indexOfScalar(u8, token, '/') != null or token[0] == '~' or std.mem.startsWith(u8, token, "./")) return true;
+    return false;
+}
+
+pub fn resolveDisplayPath(environ: std.process.Environ, token: []const u8, out: []u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, token, "~/")) {
+        var home_buf: [512]u8 = undefined;
+        const home = getEnv(environ, "HOME") orelse getProcEnviron("HOME", &home_buf) orelse return null;
+        return std.fmt.bufPrint(out, "{s}/{s}", .{ home, token[2..] }) catch null;
+    }
+    if (std.mem.eql(u8, token, "~")) {
+        var home_buf: [512]u8 = undefined;
+        const home = getEnv(environ, "HOME") orelse getProcEnviron("HOME", &home_buf) orelse return null;
+        if (home.len > out.len) return null;
+        @memcpy(out[0..home.len], home);
+        return out[0..home.len];
+    }
+    if (token.len > out.len) return null;
+    @memcpy(out[0..token.len], token);
+    return out[0..token.len];
+}
+
 pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (haystack.len < needle.len) return false;
@@ -328,6 +390,76 @@ pub const CommandPositionInfo = struct {
     prefix: []const u8,
 };
 
+/// Best command-name suggestion from history for a token prefix.
+/// Ranks by frequency then recency (most recent wins ties). Strict prefix only.
+pub fn findHistoryCommandName(history: []const []const u8, token: []const u8, cmd_status: ?*const std.StringHashMap(u8)) ?[]const u8 {
+    if (token.len == 0) return null;
+    var best: ?[]const u8 = null;
+    var best_freq: u32 = 0;
+    var best_idx: usize = std.math.maxInt(usize);
+
+    for (history, 0..) |h, i| {
+        if (cmd_status) |s| {
+            if (s.get(h)) |st| {
+                if (st != 0) continue;
+            }
+        }
+        const cmd = firstWord(h);
+        if (cmd.len <= token.len or !std.mem.startsWith(u8, cmd, token)) continue;
+
+        var seen_before = false;
+        for (history[0..i]) |prev| {
+            if (cmd_status) |s| {
+                if (s.get(prev)) |st| {
+                    if (st != 0) continue;
+                }
+            }
+            if (std.mem.eql(u8, firstWord(prev), cmd)) {
+                seen_before = true;
+                break;
+            }
+        }
+        if (seen_before) continue;
+
+        var freq: u32 = 0;
+        for (history) |h2| {
+            if (cmd_status) |s| {
+                if (s.get(h2)) |st| {
+                    if (st != 0) continue;
+                }
+            }
+            if (std.mem.eql(u8, firstWord(h2), cmd)) freq += 1;
+        }
+        if (freq > best_freq or (freq == best_freq and i < best_idx)) {
+            best = cmd;
+            best_freq = freq;
+            best_idx = i;
+        }
+    }
+    return best;
+}
+
+/// First word of the line (the command position token), honoring quotes and escapes.
+pub fn firstWord(line: []const u8) []const u8 {
+    var end: usize = 0;
+    while (end < line.len) : (end += 1) {
+        const c = line[end];
+        if (c == ' ' or c == '\t' or c == '|' or c == '&' or c == ';' or c == '(' or c == ')' or c == '{' or c == '}' or c == '\n' or c == '$') break;
+        if (c == '\\' and end + 1 < line.len and line[end + 1] == '\\') { end += 2; continue; }
+        if (c == '\'' or c == '"') {
+            const quote = c;
+            end += 1;
+            while (end < line.len) {
+                if (line[end] == quote and (end == 0 or line[end - 1] != '\\')) break;
+                end += 1;
+            }
+            if (end < line.len) end += 1;
+            continue;
+        }
+    }
+    return line[0..end];
+}
+
 pub fn getCommandPositionInfo(line: []const u8) CommandPositionInfo {
     if (line.len == 0) return .{ .is_command_position = true, .prefix = "" };
 
@@ -356,7 +488,7 @@ pub fn getCommandPositionInfo(line: []const u8) CommandPositionInfo {
             continue;
         }
         if (!in_single_quote and !in_double_quote) {
-            if (c == '|' or c == ';' or c == '&' or c == '(' or c == '`' or c == '{' or c == '\n') {
+            if (c == '|' or c == ';' or c == '&' or c == '(' or c == ')' or c == '`' or c == '{' or c == '\n') {
                 last_sep_end = i + 1;
             } else if (c == '$' and i + 1 < line.len and line[i + 1] == '(') {
                 last_sep_end = i + 2;
@@ -479,6 +611,7 @@ pub fn expandPathNative(
     candidates: *std.array_list.AlignedManaged([]const u8, null),
     raw_path: []const u8,
     dirs_only: bool,
+    allow_fuzzy: bool,
 ) void {
     var unesc_buf: [4096]u8 = undefined;
     var unesc_len: usize = 0;
@@ -607,6 +740,7 @@ pub fn expandPathNative(
                 unescaped_path: []const u8,
                 dirs_only: bool,
                 is_last: bool,
+                allow_fuzzy: bool,
                 a_alloc: std.mem.Allocator,
                 next_paths_ptr: *std.array_list.AlignedManaged(PathCandidate, null),
                 entries_scanned: usize = 0,
@@ -624,9 +758,9 @@ pub fn expandPathNative(
                             match_score = 0;
                         } else if (std.ascii.startsWithIgnoreCase(name, c.seg)) {
                             match_score = 1;
-                        } else if (containsIgnoreCase(name, c.seg)) {
+                        } else if (c.allow_fuzzy and containsIgnoreCase(name, c.seg)) {
                             match_score = 2;
-                        } else if (fuzzyMatchIgnoreCase(name, c.seg)) {
+                        } else if (c.allow_fuzzy and fuzzyMatchIgnoreCase(name, c.seg)) {
                             match_score = 3;
                         }
 
@@ -677,10 +811,27 @@ pub fn expandPathNative(
                 .unescaped_path = unescaped_path,
                 .dirs_only = dirs_only,
                 .is_last = is_last,
+                .allow_fuzzy = allow_fuzzy,
                 .a_alloc = a,
                 .next_paths_ptr = &next_paths,
             };
             iterateDir(@intCast(fd), &dent_buf, &scan_ctx, ScanCtx.onEntry);
+        }
+
+        // Prefer strict prefix matches; drop contains/fuzzy when prefixes exist.
+        var has_prefix = false;
+        for (next_paths.items) |p| {
+            if (p.score % 10 <= 1) { has_prefix = true; break; }
+        }
+        if (has_prefix) {
+            var write_i: usize = 0;
+            for (next_paths.items) |p| {
+                if (p.score % 10 <= 1) {
+                    next_paths.items[write_i] = p;
+                    write_i += 1;
+                }
+            }
+            next_paths.items.len = write_i;
         }
 
         current_paths = next_paths;
@@ -705,7 +856,61 @@ pub fn expandPathNative(
     for (current_paths.items) |c| addCandidate(allocator, candidates, c.disp_path);
 }
 
+/// True when the token exactly names an existing directory (used to suppress ghost extension).
+pub fn isExactDirMatch(environ: std.process.Environ, raw_path: []const u8) bool {
+    if (raw_path.len == 0) return false;
+    if (std.mem.eql(u8, raw_path, "~")) return true;
+
+    var dir_part: []const u8 = "";
+    var name: []const u8 = raw_path;
+    if (std.mem.lastIndexOfScalar(u8, raw_path, '/')) |idx| {
+        dir_part = raw_path[0 .. idx + 1];
+        name = raw_path[idx + 1 ..];
+    }
+    if (name.len == 0) return false;
+
+    var resolved_dir_buf: [4096]u8 = undefined;
+    var resolved_dir: []const u8 = ".";
+    if (dir_part.len > 0) {
+        if (std.mem.startsWith(u8, dir_part, "~/")) {
+            var home_buf: [512]u8 = undefined;
+            const home = getEnv(environ, "HOME") orelse getProcEnviron("HOME", &home_buf) orelse "/";
+            resolved_dir = std.fmt.bufPrint(&resolved_dir_buf, "{s}/{s}", .{ home, dir_part[2..] }) catch return false;
+        } else if (std.mem.eql(u8, dir_part, "~")) {
+            var home_buf: [512]u8 = undefined;
+            resolved_dir = getEnv(environ, "HOME") orelse getProcEnviron("HOME", &home_buf) orelse "/";
+        } else {
+            resolved_dir = dir_part;
+        }
+    }
+
+    var path_to_open = resolved_dir;
+    if (path_to_open.len > 1 and path_to_open[path_to_open.len - 1] == '/') path_to_open = path_to_open[0 .. path_to_open.len - 1];
+    var dir_z: [4096:0]u8 = undefined;
+    const pz = toCStr(&dir_z, path_to_open) orelse return false;
+    const fd = posix.system.open(pz.ptr, posix.system.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (posix.errno(fd) != .SUCCESS) return false;
+    defer _ = posix.system.close(@intCast(fd));
+
+    var name_z: [4096:0]u8 = undefined;
+    const nz = toCStr(&name_z, name) orelse return false;
+    const test_fd = posix.system.openat(@intCast(fd), nz.ptr, posix.system.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (posix.errno(test_fd) == .SUCCESS) {
+        _ = posix.system.close(@intCast(test_fd));
+        return true;
+    }
+    return false;
+}
+
 pub fn findPathMatch(environ: std.process.Environ, raw_path: []const u8, result_buf: []u8) ?[]const u8 {
+    return findPathMatchImpl(environ, raw_path, result_buf, false, false);
+}
+
+pub fn findPathMatchStrictDir(environ: std.process.Environ, raw_path: []const u8, result_buf: []u8) ?[]const u8 {
+    return findPathMatchImpl(environ, raw_path, result_buf, true, true);
+}
+
+fn findPathMatchImpl(environ: std.process.Environ, raw_path: []const u8, result_buf: []u8, strict: bool, dirs_only: bool) ?[]const u8 {
     if (raw_path.len == 0) return null;
 
     var dir_part: []const u8 = "";
@@ -746,6 +951,8 @@ pub fn findPathMatch(environ: std.process.Environ, raw_path: []const u8, result_
         fd_cast: posix.fd_t,
         file_prefix: []const u8,
         best_match_buf: *[512]u8,
+        strict: bool,
+        dirs_only: bool,
         best_match_len: usize = 0,
         best_match_is_dir: bool = false,
         exact_prefix_found: bool = false,
@@ -763,7 +970,7 @@ pub fn findPathMatch(environ: std.process.Environ, raw_path: []const u8, result_
                 if (std.mem.startsWith(u8, name, c.file_prefix) and name.len > c.file_prefix.len) {
                     matches = true;
                     is_exact = true;
-                } else if (!c.exact_prefix_found and name.len > c.file_prefix.len and std.ascii.startsWithIgnoreCase(name, c.file_prefix)) {
+                } else if (!c.strict and !c.exact_prefix_found and name.len > c.file_prefix.len and std.ascii.startsWithIgnoreCase(name, c.file_prefix)) {
                     matches = true;
                 }
 
@@ -781,6 +988,7 @@ pub fn findPathMatch(environ: std.process.Environ, raw_path: []const u8, result_
                             is_dir = isDirEntry(c.fd_cast, name, entry.d_type);
                         }
                     }
+                    if (c.dirs_only and !is_dir) return true;
 
                     if (is_exact and !c.exact_prefix_found) {
                         c.exact_prefix_found = true;
@@ -803,6 +1011,8 @@ pub fn findPathMatch(environ: std.process.Environ, raw_path: []const u8, result_
         .fd_cast = @intCast(fd),
         .file_prefix = file_prefix,
         .best_match_buf = &best_buf,
+        .strict = strict,
+        .dirs_only = dirs_only,
     };
     var dent_buf: [8192]u8 = undefined;
     iterateDir(@intCast(fd), &dent_buf, &match_ctx, MatchCtx.onEntry);
@@ -1006,6 +1216,107 @@ fn collectZoxideCompletions(
     }
 }
 
+const ScoredCand = struct { name: []const u8, freq: u32, recency: usize };
+
+fn scoreMore(_: void, a: ScoredCand, b: ScoredCand) bool {
+    if (a.freq != b.freq) return a.freq > b.freq;
+    return a.recency > b.recency;
+}
+
+/// Add history-backed candidates first (strict prefix, recency+frequency).
+/// Command position: command names. Argument position: tokens from same-command history.
+pub fn collectHistoryCandidates(
+    allocator: std.mem.Allocator,
+    candidates: *std.array_list.AlignedManaged([]const u8, null),
+    history: []const []const u8,
+    line: []const u8,
+    cursor_pos: usize,
+    cmd_status: ?*const std.StringHashMap(u8),
+) void {
+    const pt = @min(cursor_pos, line.len);
+    const start = findCompletionStart(line, pt);
+    const token = line[start..pt];
+    if (token.len == 0) return;
+    const pos_info = getCommandPositionInfo(line[0..pt]);
+
+    var scored = std.array_list.AlignedManaged(ScoredCand, null).init(allocator);
+    defer scored.deinit();
+
+    if (pos_info.is_command_position) {
+        for (history, 0..) |h, i| {
+            if (cmd_status) |s| {
+                if (s.get(h)) |st| {
+                    if (st != 0) continue;
+                }
+            }
+            const cmd = firstWord(h);
+            if (cmd.len <= token.len or !std.mem.startsWith(u8, cmd, token)) continue;
+            var seen = false;
+            for (scored.items) |s| {
+                if (std.mem.eql(u8, s.name, cmd)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            var freq: u32 = 0;
+            for (history) |h2| {
+                if (cmd_status) |s2| {
+                    if (s2.get(h2)) |st| {
+                        if (st != 0) continue;
+                    }
+                }
+                if (std.mem.eql(u8, firstWord(h2), cmd)) freq += 1;
+            }
+            scored.append(.{ .name = cmd, .freq = freq, .recency = history.len - i }) catch continue;
+        }
+    } else {
+        const ctx_cmd = pos_info.prefix;
+        if (ctx_cmd.len == 0) return;
+        for (history, 0..) |h, i| {
+            if (cmd_status) |s| {
+                if (s.get(h)) |st| {
+                    if (st != 0) continue;
+                }
+            }
+            if (!std.mem.eql(u8, firstWord(h), ctx_cmd)) continue;
+            var it = std.mem.tokenizeAny(u8, h, " \t\r\n");
+            while (it.next()) |t| {
+                if (t.len <= token.len or !std.mem.startsWith(u8, t, token)) continue;
+                if (std.mem.eql(u8, t, ctx_cmd)) continue;
+                var seen = false;
+                for (scored.items) |s| {
+                    if (std.mem.eql(u8, s.name, t)) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (seen) continue;
+                var freq: u32 = 0;
+                for (history) |h2| {
+                    if (cmd_status) |s2| {
+                        if (s2.get(h2)) |st| {
+                            if (st != 0) continue;
+                        }
+                    }
+                    if (!std.mem.eql(u8, firstWord(h2), ctx_cmd)) continue;
+                    var it2 = std.mem.tokenizeAny(u8, h2, " \t\r\n");
+                    while (it2.next()) |t2| {
+                        if (std.mem.eql(u8, t2, t)) {
+                            freq += 1;
+                            break;
+                        }
+                    }
+                }
+                scored.append(.{ .name = t, .freq = freq, .recency = history.len - i }) catch continue;
+            }
+        }
+    }
+
+    std.mem.sort(ScoredCand, scored.items, {}, scoreMore);
+    for (scored.items) |s| addCandidate(allocator, candidates, s.name);
+}
+
 pub fn collectCompletionsWithEnv(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1041,7 +1352,7 @@ pub fn collectCompletionsWithEnv(
 
     if (pos_info.is_command_position) {
         if (token.len > 0 and (token[0] == '.' or token[0] == '/' or token[0] == '~')) {
-            expandPathNative(allocator, environ, candidates, token, false);
+            expandPathNative(allocator, environ, candidates, token, false, true);
             if (candidates.items.len > 0) return;
         } else {
             for (BUILTINS_AND_KEYWORDS) |kw| {
@@ -1061,7 +1372,7 @@ pub fn collectCompletionsWithEnv(
     }
 
     if (std.mem.eql(u8, pos_info.prefix, "z") or std.mem.eql(u8, pos_info.prefix, "zi")) {
-        expandPathNative(allocator, environ, candidates, token, true);
+        expandPathNative(allocator, environ, candidates, token, true, true);
         if (candidates.items.len > 0) return;
 
         collectZoxideCompletions(allocator, io, environ, candidates, token);
@@ -1073,20 +1384,20 @@ pub fn collectCompletionsWithEnv(
         std.mem.eql(u8, pos_info.prefix, "rmdir") or
         std.mem.eql(u8, pos_info.prefix, "builtin cd"))
     {
-        expandPathNative(allocator, environ, candidates, token, true);
+        expandPathNative(allocator, environ, candidates, token, true, true);
         if (candidates.items.len > 0) return;
     }
 
     // Explicit path tokens (./, ../, ~/, /) resolve via fast native path completion
     if (token.len > 0 and (token[0] == '/' or token[0] == '~' or std.mem.startsWith(u8, token, "./") or std.mem.startsWith(u8, token, "../"))) {
-        expandPathNative(allocator, environ, candidates, token, false);
+        expandPathNative(allocator, environ, candidates, token, false, true);
         if (candidates.items.len > 0) return;
     }
 
     // Fast-path for file-oriented commands: native path completion avoids spawning bash
     if (isFileOrientedCommand(pos_info.prefix)) {
         if (token.len == 0 or token[0] != '-') {
-            expandPathNative(allocator, environ, candidates, token, false);
+            expandPathNative(allocator, environ, candidates, token, false, true);
             return;
         }
     }
@@ -1094,7 +1405,7 @@ pub fn collectCompletionsWithEnv(
     collectBashCompletions(allocator, io, candidates, line, pt);
     if (candidates.items.len > 0) return;
 
-    expandPathNative(allocator, environ, candidates, token, false);
+    expandPathNative(allocator, environ, candidates, token, false, true);
 }
 
 /// Like collectCompletionsWithEnv but never spawns a subprocess;
@@ -1107,6 +1418,7 @@ pub fn collectCompletionsNativeOnly(
     line: []const u8,
     cursor_pos: usize,
 ) void {
+    _ = command_cache_opt;
     const pt = @min(cursor_pos, line.len);
     const start = findCompletionStart(line, pt);
     const token = line[start..pt];
@@ -1133,23 +1445,11 @@ pub fn collectCompletionsNativeOnly(
 
     if (pos_info.is_command_position) {
         if (token.len > 0 and (token[0] == '.' or token[0] == '/' or token[0] == '~')) {
-            expandPathNative(allocator, environ, candidates, token, false);
-            if (candidates.items.len > 0) return;
-        } else {
-            for (BUILTINS_AND_KEYWORDS) |kw| {
-                if (std.mem.startsWith(u8, kw, token)) addCandidate(allocator, candidates, kw);
-            }
-            if (command_cache_opt) |cc| {
-                const idx = std.sort.lowerBound([]const u8, cc.commands.items, token, comparePrefix);
-                var i = idx;
-                while (i < cc.commands.items.len) : (i += 1) {
-                    const cmd = cc.commands.items[i];
-                    if (!std.mem.startsWith(u8, cmd, token)) break;
-                    addCandidate(allocator, candidates, cmd);
-                }
-            }
+            expandPathNative(allocator, environ, candidates, token, false, false);
             if (candidates.items.len > 0) return;
         }
+        // Command-name ghosts come from history (handled in editor.updateGhost), not PATH.
+        return;
     }
 
     if (std.mem.eql(u8, pos_info.prefix, "cd") or
@@ -1157,18 +1457,18 @@ pub fn collectCompletionsNativeOnly(
         std.mem.eql(u8, pos_info.prefix, "rmdir") or
         std.mem.eql(u8, pos_info.prefix, "builtin cd"))
     {
-        expandPathNative(allocator, environ, candidates, token, true);
+        expandPathNative(allocator, environ, candidates, token, true, false);
         if (candidates.items.len > 0) return;
     }
 
     if (token.len > 0 and (token[0] == '/' or token[0] == '~' or std.mem.startsWith(u8, token, "./") or std.mem.startsWith(u8, token, "../"))) {
-        expandPathNative(allocator, environ, candidates, token, false);
+        expandPathNative(allocator, environ, candidates, token, false, false);
         if (candidates.items.len > 0) return;
     }
 
     if (isFileOrientedCommand(pos_info.prefix)) {
         if (token.len == 0 or token[0] != '-') {
-            expandPathNative(allocator, environ, candidates, token, false);
+            expandPathNative(allocator, environ, candidates, token, false, false);
             return;
         }
     }
@@ -1185,7 +1485,7 @@ pub fn collectCompletionsNativeOnly(
     }
 
     // Last resort: best-effort path expansion (no subprocess)
-    expandPathNative(allocator, environ, candidates, token, false);
+    expandPathNative(allocator, environ, candidates, token, false, false);
 }
 
 pub fn collectCompletions(
@@ -1454,4 +1754,57 @@ test "collectZoxideCompletions test" {
         candidates.deinit();
     }
     collectZoxideCompletions(allocator, io, std.process.Environ.empty, &candidates, "");
+}
+
+test "isExactDirMatch and strict dir completion" {
+    const environ = std.process.Environ.empty;
+    try std.testing.expect(isExactDirMatch(environ, "src"));
+    try std.testing.expect(!isExactDirMatch(environ, "sr"));
+    try std.testing.expect(!isExactDirMatch(environ, "ghost.sh"));
+
+    var buf: [512]u8 = undefined;
+    const m = findPathMatchStrictDir(environ, "sr", &buf);
+    try std.testing.expect(m != null);
+    try std.testing.expectEqualStrings("c/", m.?);
+
+    // strict prefix: no case-insensitive fallback
+    try std.testing.expect(findPathMatchStrictDir(environ, "SR", &buf) == null);
+}
+
+test "findPathMatchStrictDir ambiguous candidates pick shortest" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "app");
+    try tmp.dir.createDirPath(std.testing.io, "app2");
+    try tmp.dir.createDirPath(std.testing.io, "apple");
+
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(std.testing.io, &tmp_buf);
+    const tmp_path = tmp_buf[0..tmp_len];
+
+    var old_cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rc = posix.system.getcwd(&old_cwd_buf, old_cwd_buf.len);
+    const old_cwd = if (posix.errno(rc) == .SUCCESS) std.mem.sliceTo(&old_cwd_buf, 0) else ".";
+    defer {
+        var old_z: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (toCStr(&old_z, old_cwd)) |pz| {
+            _ = posix.system.chdir(pz.ptr);
+        }
+    }
+    var new_z: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (toCStr(&new_z, tmp_path)) |pz| {
+        _ = posix.system.chdir(pz.ptr);
+    }
+
+    const environ = std.process.Environ.empty;
+    try std.testing.expect(isExactDirMatch(environ, "app"));
+    try std.testing.expect(!isExactDirMatch(environ, "ap"));
+
+    var buf: [512]u8 = undefined;
+    const m = findPathMatchStrictDir(environ, "ap", &buf);
+    try std.testing.expect(m != null);
+    // ambiguous: "app", "app2", "apple" all match; shortest name wins ("app")
+    try std.testing.expectEqualStrings("p/", m.?);
+    _ = allocator;
 }

@@ -1,14 +1,20 @@
 const std = @import("std");
 const posix = std.posix;
 
-pub var global_term_ptr: ?*Term = null;
+pub var global_tty_fd: posix.fd_t = posix.STDIN_FILENO;
+
+fn restoreAndExit(code: u8) callconv(.c) noreturn {
+    const reset = "\x1b[?2004l\x1b[?25h\r";
+    _ = posix.system.write(global_tty_fd, reset.ptr, reset.len);
+    std.os.linux.exit_group(@intCast(code));
+}
 
 pub fn sigintHandler(_: posix.SIG) callconv(.c) void {
-    std.process.exit(130);
+    restoreAndExit(130);
 }
 
 pub fn sigtermHandler(_: posix.SIG) callconv(.c) void {
-    std.process.exit(143);
+    restoreAndExit(143);
 }
 
 pub fn writeAll(fd: posix.fd_t, bytes: []const u8) void {

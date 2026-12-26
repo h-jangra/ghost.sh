@@ -30,6 +30,8 @@ pub fn main(init: std.process.Init) !void {
     var prompt: []const u8 = "";
     var hist_file: ?[]const u8 = null;
     var output_file: ?[]const u8 = null;
+    var suppress_cmd: []const u8 = "";
+    var status_file: ?[]const u8 = null;
 
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--prompt") or std.mem.eql(u8, arg, "-p")) {
@@ -38,13 +40,16 @@ pub fn main(init: std.process.Init) !void {
             hist_file = args.next();
         } else if (std.mem.eql(u8, arg, "--output") or std.mem.eql(u8, arg, "-o")) {
             output_file = args.next();
+        } else if (std.mem.eql(u8, arg, "--suppress")) {
+            suppress_cmd = args.next() orelse "";
+        } else if (std.mem.eql(u8, arg, "--status-file")) {
+            status_file = args.next();
         }
     }
 
     var term = try Term.init();
     defer term.deinit();
-    terminal.global_term_ptr = &term;
-    defer terminal.global_term_ptr = null;
+    terminal.global_tty_fd = term.tty_fd;
 
     const sa_int = posix.Sigaction{ .handler = .{ .handler = terminal.sigintHandler }, .mask = std.mem.zeroes(posix.system.sigset_t), .flags = 0 };
     posix.sigaction(posix.SIG.INT, &sa_int, null);
@@ -59,6 +64,8 @@ pub fn main(init: std.process.Init) !void {
 
     var editor = Editor.init(allocator, init.io, init.minimal.environ, &term, prompt);
     defer editor.deinit();
+    editor.suppress_cmd = suppress_cmd;
+    editor.extra_names = init.minimal.environ.getPosix("GHOST_NAMES") orelse "";
 
     if (hist_file) |hf| {
         editor.loadHistoryFromFile(hf);
@@ -68,6 +75,7 @@ pub fn main(init: std.process.Init) !void {
         var buf: [512]u8 = undefined;
         if (std.fmt.bufPrint(&buf, "{s}/.bash_history", .{home})) |p| editor.loadHistoryFromFile(p) else |_| {}
     }
+    if (status_file) |sf| editor.loadStatusFromFile(sf);
 
     editor.updateGhost();
     try render.renderEditor(&editor);
@@ -115,7 +123,7 @@ pub fn main(init: std.process.Init) !void {
             const total = editor.candidates.items.len;
             const ws = term.getWindowSize();
             const cols: usize = if (ws.cols > 0) ws.cols else 80;
-            const layout = MenuLayout.calculate(total, render.getMaxCandidateWidth(editor.candidates.items), cols);
+            const layout = MenuLayout.calculate(total, render.getMaxCandidateWidth(editor.candidates.items), cols, if (ws.rows > 0) ws.rows else 24);
 
             switch (key) {
                 .tab, .right => {
@@ -197,11 +205,6 @@ pub fn main(init: std.process.Init) !void {
             .down => editor.historyDown(),
             .tab, .shift_tab => {
                 if (!editor.expandHistoryLine()) {
-                    // show ellipsis while a slow completion is resolving
-                    if (editor.cursor_pos == editor.buffer.items.len and editor.ghost_suggestion == null) {
-                        editor.ghost_suggestion = "…";
-                        render.renderEditor(&editor) catch {};
-                    }
                     editor.collectCompletions();
                     editor.ghost_suggestion = null;
                     if (editor.candidates.items.len == 1) {
