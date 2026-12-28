@@ -954,31 +954,48 @@ pub const Editor = struct {
         if (self.hist_index == null) {
             self.saved_input.clearRetainingCapacity();
             self.saved_input.appendSlice(self.buffer.items) catch return;
-            self.hist_index = 0;
-        } else if (self.hist_index.? + 1 < self.history.items.len) {
-            self.hist_index.? += 1;
-        } else {
-            return;
         }
-
-        self.buffer.clearRetainingCapacity();
-        self.buffer.appendSlice(self.history.items[self.hist_index.?]) catch return;
-        self.cursor_pos = self.buffer.items.len;
+        const prefix = self.saved_input.items;
+        var i = if (self.hist_index) |idx| idx + 1 else 0;
+        while (i < self.history.items.len) : (i += 1) {
+            if (std.mem.startsWith(u8, self.history.items[i], prefix)) {
+                self.hist_index = i;
+                self.buffer.clearRetainingCapacity();
+                self.buffer.appendSlice(self.history.items[i]) catch return;
+                self.cursor_pos = self.buffer.items.len;
+                return;
+            }
+        }
+        // No older history entry starts with the typed prefix: stay put.
     }
 
     pub fn historyDown(self: *Editor) void {
         if (self.hist_index == null) return;
-        if (self.hist_index.? > 0) {
-            self.hist_index.? -= 1;
-            self.buffer.clearRetainingCapacity();
-            self.buffer.appendSlice(self.history.items[self.hist_index.?]) catch return;
-            self.cursor_pos = self.buffer.items.len;
-        } else {
+        const prefix = self.saved_input.items;
+        if (self.hist_index.? == 0) {
             self.hist_index = null;
             self.buffer.clearRetainingCapacity();
             self.buffer.appendSlice(self.saved_input.items) catch return;
             self.cursor_pos = self.buffer.items.len;
+            return;
         }
+        var i = self.hist_index.? - 1;
+        while (true) {
+            if (std.mem.startsWith(u8, self.history.items[i], prefix)) {
+                self.hist_index = i;
+                self.buffer.clearRetainingCapacity();
+                self.buffer.appendSlice(self.history.items[i]) catch return;
+                self.cursor_pos = self.buffer.items.len;
+                return;
+            }
+            if (i == 0) break;
+            i -= 1;
+        }
+        // No newer match: restore the input that was typed before the search started.
+        self.hist_index = null;
+        self.buffer.clearRetainingCapacity();
+        self.buffer.appendSlice(self.saved_input.items) catch return;
+        self.cursor_pos = self.buffer.items.len;
     }
 
     pub fn applySelectedCompletion(self: *Editor, add_space_if_file: bool) void {
@@ -1348,6 +1365,89 @@ test "Editor ghost suggestions stay responsive for single-char and exact input" 
     try std.testing.expectEqual(@as(usize, 2), n);
 }
 
+
+test "Editor history up/down matches prefix of typed input" {
+    const allocator = std.testing.allocator;
+    const term = try Term.init();
+    defer @constCast(&term).deinit();
+
+    var editor = Editor.init(allocator, std.testing.io, std.process.Environ.empty, &term, "> ");
+    defer editor.deinit();
+
+    try editor.history.append(try allocator.dupe(u8, "git push origin main"));
+    try editor.history.append(try allocator.dupe(u8, "git commit -m \"msg\""));
+    try editor.history.append(try allocator.dupe(u8, "echo hello"));
+
+    try editor.buffer.appendSlice("git");
+    editor.cursor_pos = editor.buffer.items.len;
+
+    // Up shows the most recent history entry starting with the typed prefix.
+    editor.historyUp();
+    try std.testing.expectEqualStrings("git push origin main", editor.buffer.items);
+    try std.testing.expectEqual(editor.hist_index, 0);
+
+    // Repeated Up walks older matching entries.
+    editor.historyUp();
+    try std.testing.expectEqualStrings("git commit -m \"msg\"", editor.buffer.items);
+    try std.testing.expectEqual(editor.hist_index, 1);
+
+    // No older match: Up stays put.
+    editor.historyUp();
+    try std.testing.expectEqualStrings("git commit -m \"msg\"", editor.buffer.items);
+
+    // Down walks back to the newer match.
+    editor.historyDown();
+    try std.testing.expectEqualStrings("git push origin main", editor.buffer.items);
+
+    // Down past the first match restores the typed input.
+    editor.historyDown();
+    try std.testing.expectEqualStrings("git", editor.buffer.items);
+    try std.testing.expect(editor.hist_index == null);
+}
+
+test "Editor history up/down with empty input walks all history" {
+    const allocator = std.testing.allocator;
+    const term = try Term.init();
+    defer @constCast(&term).deinit();
+
+    var editor = Editor.init(allocator, std.testing.io, std.process.Environ.empty, &term, "> ");
+    defer editor.deinit();
+
+    try editor.history.append(try allocator.dupe(u8, "git push origin main"));
+    try editor.history.append(try allocator.dupe(u8, "echo hello"));
+
+    editor.historyUp();
+    try std.testing.expectEqualStrings("git push origin main", editor.buffer.items);
+
+    editor.historyUp();
+    try std.testing.expectEqualStrings("echo hello", editor.buffer.items);
+
+    editor.historyDown();
+    try std.testing.expectEqualStrings("git push origin main", editor.buffer.items);
+
+    editor.historyDown();
+    try std.testing.expectEqualStrings("", editor.buffer.items);
+    try std.testing.expect(editor.hist_index == null);
+}
+
+test "Editor history prefix search with no match stays put" {
+    const allocator = std.testing.allocator;
+    const term = try Term.init();
+    defer @constCast(&term).deinit();
+
+    var editor = Editor.init(allocator, std.testing.io, std.process.Environ.empty, &term, "> ");
+    defer editor.deinit();
+
+    try editor.history.append(try allocator.dupe(u8, "git push origin main"));
+
+    try editor.buffer.appendSlice("zzz");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.historyUp();
+    try std.testing.expectEqualStrings("zzz", editor.buffer.items);
+    try std.testing.expect(editor.hist_index == null);
+    editor.historyDown();
+    try std.testing.expectEqualStrings("zzz", editor.buffer.items);
+}
 
 test "Editor updateGhost command-position dir exact/partial/ambiguous" {
     const allocator = std.testing.allocator;
