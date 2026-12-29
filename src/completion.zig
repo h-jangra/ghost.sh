@@ -124,6 +124,20 @@ pub fn isFileOrientedCommand(cmd: []const u8) bool {
     return false;
 }
 
+pub fn isCheckableFileCommand(cmd: []const u8) bool {
+    if (std.mem.eql(u8, cmd, "chmod") or std.mem.eql(u8, cmd, "chown")) return false;
+    return std.mem.eql(u8, cmd, "cd") or std.mem.eql(u8, cmd, "pushd") or
+        std.mem.eql(u8, cmd, "rmdir") or isFileOrientedCommand(cmd);
+}
+
+pub fn pathExists(environ: std.process.Environ, token: []const u8) bool {
+    var resolved_buf: [4096]u8 = undefined;
+    const resolved = resolveDisplayPath(environ, token, &resolved_buf) orelse return true;
+    var path_z: [4096:0]u8 = undefined;
+    const pz = toCStr(&path_z, resolved) orelse return true;
+    return posix.system.access(pz.ptr, posix.F_OK) == 0;
+}
+
 pub fn isBuiltinOrKeyword(cmd: []const u8) bool {
     for (BUILTINS_AND_KEYWORDS) |kw| {
         if (std.mem.eql(u8, cmd, kw)) return true;
@@ -390,21 +404,39 @@ pub const CommandPositionInfo = struct {
     prefix: []const u8,
 };
 
+pub fn historyRankScore(history_len: usize, idx: usize, freq: u32, succeeded: bool) usize {
+    return (history_len - idx) + @as(usize, @min(freq, 20)) * 4 + (if (succeeded) @as(usize, 2) else 0);
+}
+
 /// Best command-name suggestion from history for a token prefix.
-/// Ranks by frequency then recency (most recent wins ties). Strict prefix only.
-pub fn findHistoryCommandName(history: []const []const u8, token: []const u8, cmd_status: ?*const std.StringHashMap(u8)) ?[]const u8 {
-    _ = cmd_status;
+/// Ranks by recency, frequency, and known success, skipping failed commands.
+pub fn findHistoryCommandName(
+    history: []const []const u8,
+    token: []const u8,
+    cmd_status: ?*const std.StringHashMap(u8),
+    history_freq: ?*const std.StringHashMap(u32),
+) ?[]const u8 {
     if (token.len == 0) return null;
     var best: ?[]const u8 = null;
-    var best_freq: u32 = 0;
+    var best_score: usize = 0;
     var best_idx: usize = std.math.maxInt(usize);
 
     for (history, 0..) |h, i| {
+        if (cmd_status) |cs| {
+            if (cs.get(h)) |s| {
+                if (s != 0) continue;
+            }
+        }
         const cmd = firstWord(h);
         if (cmd.len <= token.len or !std.mem.startsWith(u8, cmd, token)) continue;
 
         var seen_before = false;
         for (history[0..i]) |prev| {
+            if (cmd_status) |cs| {
+                if (cs.get(prev)) |s| {
+                    if (s != 0) continue;
+                }
+            }
             if (std.mem.eql(u8, firstWord(prev), cmd)) {
                 seen_before = true;
                 break;
@@ -413,12 +445,24 @@ pub fn findHistoryCommandName(history: []const []const u8, token: []const u8, cm
         if (seen_before) continue;
 
         var freq: u32 = 0;
+        var has_success = false;
         for (history) |h2| {
-            if (std.mem.eql(u8, firstWord(h2), cmd)) freq += 1;
+            var is_ok = false;
+            if (cmd_status) |cs| {
+                if (cs.get(h2)) |s| {
+                    if (s != 0) continue;
+                    is_ok = true;
+                }
+            }
+            if (std.mem.eql(u8, firstWord(h2), cmd)) {
+                freq +|= if (history_freq) |hf| (hf.get(h2) orelse 1) else 1;
+                if (is_ok) has_success = true;
+            }
         }
-        if (freq > best_freq or (freq == best_freq and i < best_idx)) {
+        const score = historyRankScore(history.len, i, freq, has_success);
+        if (score > best_score or (score == best_score and i < best_idx)) {
             best = cmd;
-            best_freq = freq;
+            best_score = score;
             best_idx = i;
         }
     }
@@ -1210,9 +1254,11 @@ fn scoreMore(_: void, a: ScoredCand, b: ScoredCand) bool {
 }
 
 /// Add history-backed candidates first (strict prefix, recency+frequency).
-/// Command position: command names. Argument position: tokens from same-command history.
+/// Command position: command names. Argument position: tokens from same-command history,
+/// skipping stale file/dir arguments that do not exist.
 pub fn collectHistoryCandidates(
     allocator: std.mem.Allocator,
+    environ: std.process.Environ,
     candidates: *std.array_list.AlignedManaged([]const u8, null),
     history: []const []const u8,
     line: []const u8,
@@ -1250,12 +1296,19 @@ pub fn collectHistoryCandidates(
     } else {
         const ctx_cmd = pos_info.prefix;
         if (ctx_cmd.len == 0) return;
+        const is_file_cmd = isCheckableFileCommand(ctx_cmd);
+        const is_creator_cmd = std.mem.eql(u8, ctx_cmd, "touch") or std.mem.eql(u8, ctx_cmd, "mkdir");
         for (history, 0..) |h, i| {
             if (!std.mem.eql(u8, firstWord(h), ctx_cmd)) continue;
             var it = std.mem.tokenizeAny(u8, h, " \t\r\n");
             while (it.next()) |t| {
                 if (t.len <= token.len or !std.mem.startsWith(u8, t, token)) continue;
                 if (std.mem.eql(u8, t, ctx_cmd)) continue;
+                if (!is_creator_cmd and t[0] != '-' and std.mem.indexOfAny(u8, t, ":=$*?[`'\"") == null) {
+                    const check_path = is_file_cmd or t[0] == '/' or std.mem.startsWith(u8, t, "~/") or
+                        std.mem.startsWith(u8, t, "./") or std.mem.startsWith(u8, t, "../");
+                    if (check_path and !pathExists(environ, t)) continue;
+                }
                 var seen = false;
                 for (scored.items) |s| {
                     if (std.mem.eql(u8, s.name, t)) {
@@ -1774,4 +1827,31 @@ test "findPathMatchStrictDir ambiguous candidates pick shortest" {
     // ambiguous: "app", "app2", "apple" all match; shortest name wins ("app")
     try std.testing.expectEqualStrings("p/", m.?);
     _ = allocator;
+}
+
+test "collectHistoryCandidates skips stale file args" {
+    const allocator = std.testing.allocator;
+    const environ = std.process.Environ.empty;
+    var candidates = std.array_list.AlignedManaged([]const u8, null).init(allocator);
+    defer {
+        for (candidates.items) |c| allocator.free(c);
+        candidates.deinit();
+    }
+
+    const history = [_][]const u8{
+        "nvim README.md",
+        "nvim Readme.md",
+        "git checkout",
+    };
+
+    collectHistoryCandidates(allocator, environ, &candidates, &history, "nvim R", 6, null);
+    try std.testing.expectEqual(@as(usize, 1), candidates.items.len);
+    try std.testing.expectEqualStrings("Readme.md", candidates.items[0]);
+
+    for (candidates.items) |c| allocator.free(c);
+    candidates.clearRetainingCapacity();
+
+    collectHistoryCandidates(allocator, environ, &candidates, &history, "git c", 5, null);
+    try std.testing.expectEqual(@as(usize, 1), candidates.items.len);
+    try std.testing.expectEqualStrings("checkout", candidates.items[0]);
 }

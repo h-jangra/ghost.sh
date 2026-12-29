@@ -98,6 +98,7 @@ pub const Editor = struct {
     buffer: ArrayList(u8),
     cursor_pos: usize = 0,
     history: ArrayList([]const u8),
+    history_freq: std.StringHashMap(u32),
     cmd_status: std.StringHashMap(u8),
     hist_index: ?usize = null,
     saved_input: ArrayList(u8),
@@ -141,6 +142,7 @@ pub const Editor = struct {
             .prompt_vis_w = render.getVisibleWidth(last),
             .buffer = ArrayList(u8).init(allocator),
             .history = ArrayList([]const u8).init(allocator),
+            .history_freq = std.StringHashMap(u32).init(allocator),
             .cmd_status = std.StringHashMap(u8).init(allocator),
             .saved_input = ArrayList(u8).init(allocator),
             .candidates = ArrayList([]const u8).init(allocator),
@@ -164,6 +166,7 @@ pub const Editor = struct {
         self.buffer.deinit();
         for (self.history.items) |item| self.allocator.free(item);
         self.history.deinit();
+        self.history_freq.deinit();
         var it = self.cmd_status.iterator();
         while (it.next()) |e| self.allocator.free(e.key_ptr.*);
         self.cmd_status.deinit();
@@ -215,6 +218,7 @@ pub const Editor = struct {
     }
 
     pub fn isCommandFailed(self: *const Editor, cmd: []const u8) bool {
+        if (self.suppress_cmd.len > 0 and std.mem.eql(u8, cmd, self.suppress_cmd)) return true;
         if (self.cmd_status.get(cmd)) |s| return s != 0;
         return false;
     }
@@ -222,9 +226,6 @@ pub const Editor = struct {
     pub fn loadHistoryFromFile(self: *Editor, path: []const u8) void {
         const content = readFileAlloc(self.allocator, path, 2 * 1024 * 1024) orelse return;
         defer self.allocator.free(content);
-
-        var seen = std.StringHashMap(void).init(self.allocator);
-        defer seen.deinit();
 
         var pos: usize = content.len;
         var count: usize = 0;
@@ -251,19 +252,73 @@ pub const Editor = struct {
             }
             if (trimmed.len == 0) continue;
 
-            if (!seen.contains(trimmed)) {
+            if (self.history_freq.getPtr(trimmed)) |freq| {
+                freq.* +|= 1;
+            } else {
                 const dup = self.allocator.dupe(u8, trimmed) catch continue;
-                seen.put(trimmed, {}) catch {
+                self.history_freq.put(dup, 1) catch {
                     self.allocator.free(dup);
                     continue;
                 };
                 self.history.append(dup) catch {
+                    _ = self.history_freq.remove(dup);
                     self.allocator.free(dup);
                     continue;
                 };
                 count += 1;
             }
         }
+    }
+
+    fn extractCheckablePathArg(cmd: []const u8) ?[]const u8 {
+        if (std.mem.indexOfAny(u8, cmd, "|&;><\n$*?[`'\"") != null) return null;
+        var it = std.mem.tokenizeAny(u8, cmd, " \t");
+        const first = it.next() orelse return null;
+        if (std.mem.eql(u8, first, "touch") or std.mem.eql(u8, first, "mkdir")) return null;
+        const check_first_arg = completion.isCheckableFileCommand(first);
+        while (it.next()) |tok| {
+            if (tok[0] == '-') continue;
+            if (std.mem.indexOfAny(u8, tok, ":=") != null) {
+                if (check_first_arg) return null;
+                continue;
+            }
+            if (check_first_arg) return tok;
+            if (tok[0] == '/' or std.mem.startsWith(u8, tok, "~/") or
+                std.mem.startsWith(u8, tok, "./") or std.mem.startsWith(u8, tok, "../"))
+            {
+                return tok;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    fn findBestHistorySuggestion(self: *const Editor, input: []const u8) ?[]const u8 {
+        var best: ?[]const u8 = null;
+        var best_score: usize = 0;
+        var best_idx: usize = std.math.maxInt(usize);
+        var checks_left: usize = 8; // cap stat/access calls per keystroke
+
+        for (self.history.items, 0..) |h, i| {
+            if (h.len <= input.len or !std.mem.startsWith(u8, h, input)) continue;
+            if (self.isCommandFailed(h)) continue;
+
+            const freq = self.history_freq.get(h) orelse 1;
+            const succeeded = if (self.cmd_status.get(h)) |s| s == 0 else false;
+            const score = completion.historyRankScore(self.history.items.len, i, freq, succeeded);
+            if (!(score > best_score or (score == best_score and i < best_idx))) continue;
+
+            if (extractCheckablePathArg(h)) |path_tok| {
+                if (checks_left == 0) continue;
+                checks_left -= 1;
+                if (!completion.pathExists(self.environ, path_tok)) continue;
+            }
+
+            best = h;
+            best_score = score;
+            best_idx = i;
+        }
+        return best;
     }
 
     pub fn updateGhost(self: *Editor) void {
@@ -302,12 +357,10 @@ pub const Editor = struct {
 
         const pos_info = completion.getCommandPositionInfo(input);
 
-        // 1) Command history (full-line prefix), highest priority (most recent first).
-        for (self.history.items) |h| {
-            if (std.mem.startsWith(u8, h, input) and h.len > input.len) {
-                self.ghost_suggestion = h[input.len..];
-                return;
-            }
+        // 1) Command history (full-line prefix): prefer recent, frequent, successful, non-stale commands.
+        if (self.findBestHistorySuggestion(input)) |full_cmd| {
+            self.ghost_suggestion = full_cmd[input.len..];
+            return;
         }
 
         const in_command_pos = pos_info.is_command_position and pos_info.prefix.len > 0;
@@ -321,7 +374,7 @@ pub const Editor = struct {
                 }
             } else {
                 // 2) Executables/shell commands.
-                if (completion.findHistoryCommandName(self.history.items, pos_info.prefix, &self.cmd_status)) |full_cmd| {
+                if (completion.findHistoryCommandName(self.history.items, pos_info.prefix, &self.cmd_status, &self.history_freq)) |full_cmd| {
                     if (full_cmd.len > pos_info.prefix.len) {
                         self.ghost_buf.appendSlice(full_cmd[pos_info.prefix.len..]) catch return;
                         self.ghost_suggestion = self.ghost_buf.items;
@@ -433,7 +486,7 @@ pub const Editor = struct {
         self.completion_cache.clear();
         self.comp_start_byte = completion.findCompletionStart(self.buffer.items, self.cursor_pos);
 
-        completion.collectHistoryCandidates(self.allocator, &self.candidates, self.history.items, self.buffer.items, self.cursor_pos, &self.cmd_status);
+        completion.collectHistoryCandidates(self.allocator, self.environ, &self.candidates, self.history.items, self.buffer.items, self.cursor_pos, &self.cmd_status);
 
         completion.collectCompletionsWithEnv(
             self.allocator,
@@ -1525,5 +1578,136 @@ test "Editor updateGhost command-position dir exact/partial/ambiguous" {
     editor.updateGhost();
     try std.testing.expect(editor.ghost_suggestion != null);
     try std.testing.expectEqualStrings("et prod", editor.ghost_suggestion.?);
+}
+
+test "Editor autosuggestions prefer recent frequent successful and skip stale paths" {
+    const allocator = std.testing.allocator;
+    const term = try Term.init();
+    defer @constCast(&term).deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "real_dir");
+    {
+        const f = try tmp.dir.createFile(std.testing.io, "real.txt", .{});
+        defer f.close(std.testing.io);
+    }
+
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(std.testing.io, &tmp_buf);
+    const tmp_path = tmp_buf[0..tmp_len];
+
+    var hist_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const hist_path = try std.fmt.bufPrint(&hist_path_buf, "{s}/hist", .{tmp_path});
+    const real_dir = try std.fmt.allocPrint(allocator, "{s}/real_dir", .{tmp_path});
+    defer allocator.free(real_dir);
+    const gone_dir = try std.fmt.allocPrint(allocator, "{s}/gone_dir", .{tmp_path});
+    defer allocator.free(gone_dir);
+    const real_file = try std.fmt.allocPrint(allocator, "{s}/real.txt", .{tmp_path});
+    defer allocator.free(real_file);
+    const gone_file = try std.fmt.allocPrint(allocator, "{s}/gone.txt", .{tmp_path});
+    defer allocator.free(gone_file);
+
+    const hist_content = try std.fmt.allocPrint(
+        allocator,
+        \\git status
+        \\git status
+        \\git status
+        \\git status
+        \\git stash
+        \\git badcmd
+        \\cd {s}
+        \\cd {s}
+        \\cat {s}
+        \\cat {s}
+        \\touch {s}/new_file.txt
+        \\
+    ,
+        .{ real_dir, gone_dir, real_file, gone_file, tmp_path },
+    );
+    defer allocator.free(hist_content);
+    try writeFile(hist_path, hist_content);
+
+    var editor = Editor.init(allocator, std.testing.io, std.process.Environ.empty, &term, "> ");
+    defer editor.deinit();
+    editor.loadHistoryFromFile(hist_path);
+
+    // Mark "git badcmd" as failed (exit 127).
+    const bad_key = try allocator.dupe(u8, "git badcmd");
+    try editor.cmd_status.put(bad_key, 127);
+
+    // Frequent "git status" beats slightly more recent "git stash", skipping failed "git badcmd".
+    try editor.buffer.appendSlice("git ");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+    try std.testing.expectEqualStrings("status", editor.ghost_suggestion.?);
+
+    // Failed command is never suggested even on exact prefix.
+    editor.buffer.clearRetainingCapacity();
+    try editor.buffer.appendSlice("git bad");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion == null);
+
+    // Stale cd/cat paths are skipped in favor of valid alternatives, without pruning history.
+    editor.buffer.clearRetainingCapacity();
+    try editor.buffer.appendSlice("cd ");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+    try std.testing.expectEqualStrings(real_dir, editor.ghost_suggestion.?);
+
+    editor.buffer.clearRetainingCapacity();
+    try editor.buffer.appendSlice("cat ");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+    try std.testing.expectEqualStrings(real_file, editor.ghost_suggestion.?);
+
+    var kept_gone_dir = false;
+    const expected_gone_cd = try std.fmt.allocPrint(allocator, "cd {s}", .{gone_dir});
+    defer allocator.free(expected_gone_cd);
+    for (editor.history.items) |h| {
+        if (std.mem.eql(u8, h, expected_gone_cd)) kept_gone_dir = true;
+    }
+    try std.testing.expect(kept_gone_dir);
+
+    // touch creates new files, so nonexistent target is still suggested.
+    editor.buffer.clearRetainingCapacity();
+    try editor.buffer.appendSlice("touch ");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+    const expected_touch = try std.fmt.allocPrint(allocator, "{s}/new_file.txt", .{tmp_path});
+    defer allocator.free(expected_touch);
+    try std.testing.expectEqualStrings(expected_touch, editor.ghost_suggestion.?);
+
+    // Right arrow at end of line accepts the ghost suggestion.
+    editor.moveCursorRight();
+    const full_touch = try std.fmt.allocPrint(allocator, "touch {s}/new_file.txt", .{tmp_path});
+    defer allocator.free(full_touch);
+    try std.testing.expectEqualStrings(full_touch, editor.buffer.items);
+
+    // Command-name fallback skips failed history commands.
+    editor.command_cache.commands.clearRetainingCapacity();
+    editor.command_cache.loaded = true;
+    const fail_cmd = try allocator.dupe(u8, "zzzfail arg");
+    const ok_cmd = try allocator.dupe(u8, "zzzok arg");
+    try editor.history.append(fail_cmd);
+    try editor.history.append(ok_cmd);
+    try editor.cmd_status.put(try allocator.dupe(u8, "zzzfail arg"), 127);
+    const picked = completion.findHistoryCommandName(editor.history.items, "zzz", &editor.cmd_status, &editor.history_freq);
+    try std.testing.expect(picked != null);
+    try std.testing.expectEqualStrings("zzzok", picked.?);
+
+    // suppress_cmd also prevents suggesting a failed command.
+    editor.suppress_cmd = "git status";
+    editor.buffer.clearRetainingCapacity();
+    try editor.buffer.appendSlice("git ");
+    editor.cursor_pos = editor.buffer.items.len;
+    editor.updateGhost();
+    try std.testing.expect(editor.ghost_suggestion != null);
+    try std.testing.expectEqualStrings("stash", editor.ghost_suggestion.?);
 }
 
